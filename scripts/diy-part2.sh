@@ -7,7 +7,7 @@
 set -euo pipefail
 
 BRAND_TEXT="Powered By 小赵先生"
-DEVICE_TAG="JCG Q30 Pro · ImmortalWrt 24.10 (MT7981B MTWiFi + HWNAT)"
+DEVICE_TAG="JCG Q30 Pro (512MB) · ImmortalWrt 24.10 (MT7981B MTWiFi + HWNAT)"
 
 require_file() {
     local path="$1"
@@ -49,7 +49,7 @@ PY
 # ------------------------------------------------------------------------------
 # 1. Default LAN IP -> 192.168.6.1 (in package/base-files/files/bin/config_generate)
 # ------------------------------------------------------------------------------
-echo "==> [1/6] Ensuring default LAN IP is 192.168.6.1 in config_generate"
+echo "==> [1/7] Ensuring default LAN IP is 192.168.6.1 in config_generate"
 CFG_GEN="package/base-files/files/bin/config_generate"
 require_file "$CFG_GEN"
 
@@ -86,9 +86,36 @@ print(f"OK: Verified 192.168.6.1 in {path}")
 PY
 
 # ------------------------------------------------------------------------------
-# 2. Prevent default-settings from reverting luci.main.lang back to auto
+# 2. Adapt JCG Q30 Pro DTS memory node to 512MB RAM (0x20000000)
 # ------------------------------------------------------------------------------
-echo "==> [2/6] Aligning default-settings language default to zh_cn"
+echo "==> [2/7] Patching mt7981b-jcg-q30-pro.dts memory node for 512MB RAM"
+Q30_DTS="target/linux/mediatek/dts/mt7981b-jcg-q30-pro.dts"
+require_file "$Q30_DTS"
+
+python3 - "$Q30_DTS" <<'PY'
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    content = f.read()
+
+old = "reg = <0 0x40000000 0 0x10000000>;"
+new = "reg = <0 0x40000000 0 0x20000000>;"
+if new not in content:
+    if old not in content:
+        sys.exit(f"ERROR: Expected 256MB memory anchor {old!r} not found in {path}")
+    content = content.replace(old, new, 1)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+assert new in content and old not in content
+print(f"OK: Updated memory size to 512MB (0x20000000) in {path}")
+PY
+
+# ------------------------------------------------------------------------------
+# 3. Prevent default-settings from reverting luci.main.lang back to auto
+# ------------------------------------------------------------------------------
+echo "==> [3/7] Aligning default-settings language default to zh_cn"
 DEF_SET="package/emortal/default-settings/files/99-default-settings"
 require_file "$DEF_SET"
 
@@ -113,9 +140,9 @@ print(f"OK: Updated language default in {path}")
 PY
 
 # ------------------------------------------------------------------------------
-# 3. Upgrade feeds/packages/lang/golang to 27.x (Go 1.27 for Xray-core / sing-box)
+# 4. Upgrade feeds/packages/lang/golang to 27.x (Go 1.27 for Xray-core / sing-box)
 # ------------------------------------------------------------------------------
-echo "==> [3/6] Upgrading feeds/packages/lang/golang to sbwml/packages_lang_golang (27.x)"
+echo "==> [4/7] Upgrading feeds/packages/lang/golang to sbwml/packages_lang_golang (27.x)"
 rm -rf feeds/packages/lang/golang
 git clone --depth=1 --single-branch -b 27.x \
     https://github.com/sbwml/packages_lang_golang.git \
@@ -132,9 +159,9 @@ rm -rf tmp
 ./scripts/feeds install -p packages -f golang
 
 # ------------------------------------------------------------------------------
-# 4. Pull Vantage theme (luci-theme-vantage) & companion dashboard (luci-app-vantage)
+# 5. Pull Vantage theme (luci-theme-vantage) & companion dashboard (luci-app-vantage)
 # ------------------------------------------------------------------------------
-echo "==> [4/6] Fetching anothaDev/luci-theme-vantage (theme + dashboard)"
+echo "==> [5/7] Fetching anothaDev/luci-theme-vantage (theme + dashboard)"
 rm -rf package/vantage feeds/luci/themes/luci-theme-vantage
 VANTAGE_TMP="$(mktemp -d)"
 trap 'rm -rf "$VANTAGE_TMP"' EXIT
@@ -154,9 +181,9 @@ grep -Fq 'PKG_NAME:=luci-app-vantage' package/vantage/luci-app-vantage/Makefile 
     || { echo "ERROR: Invalid luci-app-vantage Makefile" >&2; exit 1; }
 
 # ------------------------------------------------------------------------------
-# 5. System identity: /etc/openwrt_release & /etc/banner
+# 6. System identity: /etc/openwrt_release & /etc/banner
 # ------------------------------------------------------------------------------
-echo "==> [5/6] Patching /etc/openwrt_release and /etc/banner with branding"
+echo "==> [6/7] Patching /etc/openwrt_release and /etc/banner with branding"
 OPENWRT_REL="package/base-files/files/etc/openwrt_release"
 BANNER_FILE="package/base-files/files/etc/banner"
 require_file "$OPENWRT_REL"
@@ -185,7 +212,7 @@ with open(banner_path, "r", encoding="utf-8") as f:
     banner = f.read()
 
 anchor_banner = " %D %V, %C\n"
-add_banner = f" %D %V, %C\n {brand} | JCG Q30 Pro (MT7981B MTWiFi)\n"
+add_banner = f" %D %V, %C\n {brand} | JCG Q30 Pro 512MB (MT7981B MTWiFi)\n"
 if brand not in banner:
     if anchor_banner not in banner:
         sys.exit(f"ERROR: Expected anchor {anchor_banner!r} not found in {banner_path}")
@@ -197,9 +224,9 @@ print(f"OK: Patched {banner_path}")
 PY
 
 # ------------------------------------------------------------------------------
-# 6. LuCI UI Branding: Status -> Overview (10_system.js) & Vantage theme/dashboard
+# 7. LuCI UI Branding: Status -> Overview (10_system.js) & Vantage theme/dashboard
 # ------------------------------------------------------------------------------
-echo "==> [6/6] Patching Status -> Overview and Vantage theme/dashboard UI"
+echo "==> [7/7] Patching Status -> Overview and Vantage theme/dashboard UI"
 SYS_JS="feeds/luci/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js"
 VANTAGE_FOOTER="package/vantage/luci-theme-vantage/ucode/template/themes/vantage/footer.ut"
 VANTAGE_LOGIN="package/vantage/luci-theme-vantage/ucode/template/themes/vantage/sysauth.ut"

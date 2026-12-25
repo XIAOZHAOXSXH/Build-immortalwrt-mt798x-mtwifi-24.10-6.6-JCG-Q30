@@ -154,13 +154,17 @@ jobs:
           assert_enabled "CONFIG_TARGET_mediatek_filogic"
           assert_enabled "CONFIG_TARGET_mediatek_filogic_DEVICE_jcg_q30-pro"
 
-          # Closed-source MTWiFi & MTK HWNAT/PPE
+          # Closed-source MTWiFi & MTK HWNAT/PPE (plus critical mt_wifi compile flags)
           assert_enabled "CONFIG_PACKAGE_kmod-mt_wifi"
           assert_enabled "CONFIG_PACKAGE_kmod-conninfra"
           assert_enabled "CONFIG_PACKAGE_kmod-warp"
           assert_enabled "CONFIG_PACKAGE_kmod-mediatek_hnat"
           assert_enabled "CONFIG_PACKAGE_luci-app-mtwifi-cfg"
           assert_enabled "CONFIG_PACKAGE_luci-app-turboacc-mtk"
+          assert_enabled "CONFIG_MTK_OWE_SUPPORT"
+          assert_enabled "CONFIG_MTK_MGMT_TXPWR_CTRL"
+          assert_enabled "CONFIG_MTK_WIFI_FW_BIN_LOAD"
+          assert_enabled "CONFIG_MTK_WIFI_BASIC_FUNC"
 
           # Themes & Chinese i18n
           assert_enabled "CONFIG_PACKAGE_luci-theme-vantage"
@@ -183,7 +187,9 @@ jobs:
           assert_enabled "CONFIG_PACKAGE_v2ray-geoip"
           assert_enabled "CONFIG_PACKAGE_v2ray-geosite"
 
-          # Forbidden conflicts (plain dnsmasq, Flow Offloading, Shortcut-FE)
+          # 512MB RAM mode (no 256MB memory shrink) & forbidden conflicts
+          assert_disabled "CONFIG_MTK_MEMORY_SHRINK"
+          assert_disabled "CONFIG_MTK_MEMORY_SHRINK_AGGRESS"
           assert_disabled "CONFIG_PACKAGE_dnsmasq"
           assert_disabled "CONFIG_PACKAGE_luci-app-turboacc"
           assert_disabled "CONFIG_PACKAGE_kmod-nft-offload"
@@ -271,7 +277,7 @@ jobs:
           if [ -n "${CUSTOM_TAG}" ]; then
             RELEASE_TAG="${CUSTOM_TAG}"
           else
-            RELEASE_TAG="JCG-Q30-Pro-$(date +'%Y%m%d-%H%M')"
+            RELEASE_TAG="JCG-Q30-Pro-512M-$(date +'%Y%m%d-%H%M')"
           fi
           {
             echo "BUILD_DATE=${BUILD_DATE}"
@@ -279,13 +285,13 @@ jobs:
           } >> "${GITHUB_ENV}"
 
           cat <<EOF > "${GITHUB_WORKSPACE}/release_notes.md"
-          ## JCG Q30 / Q30 Pro — ImmortalWrt 24.10 (Linux 6.6) 定制固件
+          ## JCG Q30 / Q30 Pro (512MB 内存版) — ImmortalWrt 24.10 (Linux 6.6) 定制固件
 
           > **Powered By 小赵先生**
 
           - **构建时间**：${BUILD_DATE}
           - **上游源码**：\`${UPSTREAM_REPO}\`（分支：\`${UPSTREAM_BRANCH}\`）
-          - **目标平台**：\`${TARGET_BOARD}/${TARGET_SUBTARGET}\` / \`${DEVICE_PROFILE}\`
+          - **目标平台**：\`${TARGET_BOARD}/${TARGET_SUBTARGET}\` / \`${DEVICE_PROFILE}\`（**512MB RAM**，DTS \`0x20000000\`，关闭 \`MTK_MEMORY_SHRINK\` 释放完整 MTWiFi/WED 缓冲环）
           - **默认后台地址**：\`http://192.168.6.1\`（用户名 \`root\`，默认密码为空）
           - **默认主题 / 语言**：Vantage（含 Dashboard，保留 Bootstrap 回退） / 简体中文（\`Asia/Shanghai\`）
           - **驱动与加速**：MTK 闭源 \`mt_wifi\` + HWNAT/PPE + WARP/WED（已禁用主线 Flow Offloading / Shortcut-FE）
@@ -301,7 +307,7 @@ jobs:
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ImmortalWrt-JCG-Q30-Pro-${{ env.RELEASE_TAG }}
+          name: ImmortalWrt-JCG-Q30-Pro-512M-${{ env.RELEASE_TAG }}
           path: release_assets/
           retention-days: 14
 
@@ -310,7 +316,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: "ImmortalWrt 24.10 JCG Q30 Pro (${{ env.RELEASE_TAG }})"
+          name: "ImmortalWrt 24.10 JCG Q30 Pro 512MB (${{ env.RELEASE_TAG }})"
           body_path: release_notes.md
           files: release_assets/*
           make_latest: true
