@@ -1,0 +1,316 @@
+name: Build ImmortalWrt for JCG Q30 Pro
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish compiled firmware to GitHub Releases"
+        type: boolean
+        default: true
+      release_tag:
+        description: "Custom Release tag (leave blank for auto timestamp)"
+        type: string
+        default: ""
+      ssh_debug:
+        description: "Enable tmate SSH debug session after defconfig"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: https://github.com/padavanonly/immortalwrt-mt798x-mtwifi.git
+  UPSTREAM_BRANCH: openwrt-24.10-6.6
+  TARGET_BOARD: mediatek
+  TARGET_SUBTARGET: filogic
+  DEVICE_PROFILE: jcg_q30-pro
+  CONFIG_FILE: configs/jcg_q30-pro.config
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          echo "=== Disk usage BEFORE cleanup ==="
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/share/chromium \
+            /usr/local/.ghcup
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          sudo apt-get clean
+          echo "=== Disk usage AFTER cleanup ==="
+          df -h
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz genisoimage msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+
+      - name: Clone upstream ImmortalWrt source
+        run: |
+          git clone --depth=1 --single-branch -b "${UPSTREAM_BRANCH}" "${UPSTREAM_REPO}" openwrt
+          git -C openwrt log -n 1 --oneline
+
+      - name: Run diy-part1.sh (configure PassWall feeds)
+        working-directory: openwrt
+        run: |
+          chmod +x "${GITHUB_WORKSPACE}/scripts/diy-part1.sh"
+          "${GITHUB_WORKSPACE}/scripts/diy-part1.sh"
+
+      - name: Update feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+
+      - name: Clean conflicting packages from mainline feeds
+        working-directory: openwrt
+        run: |
+          echo "==> Removing PassWall-conflicting packages from feeds/packages and feeds/luci"
+          rm -rf feeds/packages/net/{chinadns-ng,dns2socks,geoview,hysteria,ipt2socks,microsocks,naiveproxy,shadow-tls,shadowsocks-rust,shadowsocksr-libev,simple-obfs,sing-box,smartdns,tcping,v2ray-geodata,v2ray-plugin,xray-core,xray-plugin}
+          rm -rf feeds/luci/applications/luci-app-passwall
+          rm -rf feeds/luci/themes/luci-theme-vantage
+          # Rebuild local feed indexes so deleted entries are purged before feeds install
+          ./scripts/feeds update -i
+
+      - name: Install feeds and verify PassWall precedence
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds install -a
+          test -L package/feeds/passwall_packages/xray-core \
+            || { echo "ERROR: xray-core was not installed from passwall_packages" >&2; exit 1; }
+          test -L package/feeds/passwall_packages/sing-box \
+            || { echo "ERROR: sing-box was not installed from passwall_packages" >&2; exit 1; }
+          test -L package/feeds/passwall_luci/luci-app-passwall \
+            || { echo "ERROR: luci-app-passwall was not installed from passwall_luci" >&2; exit 1; }
+          test ! -e package/feeds/packages/xray-core \
+            || { echo "ERROR: Conflicting packages/xray-core still exists" >&2; exit 1; }
+          test ! -e package/feeds/luci/luci-app-passwall \
+            || { echo "ERROR: Conflicting luci/luci-app-passwall still exists" >&2; exit 1; }
+
+      - name: Run diy-part2.sh (Go 1.27, Vantage, LAN IP, branding patches)
+        working-directory: openwrt
+        run: |
+          chmod +x "${GITHUB_WORKSPACE}/scripts/diy-part2.sh"
+          "${GITHUB_WORKSPACE}/scripts/diy-part2.sh"
+
+      - name: Copy custom files overlay and apply seed config
+        working-directory: openwrt
+        run: |
+          mkdir -p files
+          cp -a "${GITHUB_WORKSPACE}/files/." files/
+          chmod +x files/etc/uci-defaults/*
+          cp -f "${GITHUB_WORKSPACE}/${CONFIG_FILE}" .config
+          make defconfig
+
+      - name: Verify critical .config symbols
+        working-directory: openwrt
+        run: |
+          assert_enabled() {
+            local sym="$1"
+            if ! grep -Eq "^${sym}=y$" .config; then
+              echo "ERROR: Expected ${sym}=y in .config after make defconfig!" >&2
+              grep -E "${sym}" .config || true
+              exit 1
+            fi
+          }
+
+          assert_disabled() {
+            local sym="$1"
+            if grep -Eq "^${sym}=(y|m)$" .config; then
+              echo "ERROR: Forbidden symbol ${sym} is enabled in .config!" >&2
+              grep -E "^${sym}=" .config
+              exit 1
+            fi
+          }
+
+          # Target & Profile
+          assert_enabled "CONFIG_TARGET_mediatek"
+          assert_enabled "CONFIG_TARGET_mediatek_filogic"
+          assert_enabled "CONFIG_TARGET_mediatek_filogic_DEVICE_jcg_q30-pro"
+
+          # Closed-source MTWiFi & MTK HWNAT/PPE
+          assert_enabled "CONFIG_PACKAGE_kmod-mt_wifi"
+          assert_enabled "CONFIG_PACKAGE_kmod-conninfra"
+          assert_enabled "CONFIG_PACKAGE_kmod-warp"
+          assert_enabled "CONFIG_PACKAGE_kmod-mediatek_hnat"
+          assert_enabled "CONFIG_PACKAGE_luci-app-mtwifi-cfg"
+          assert_enabled "CONFIG_PACKAGE_luci-app-turboacc-mtk"
+
+          # Themes & Chinese i18n
+          assert_enabled "CONFIG_PACKAGE_luci-theme-vantage"
+          assert_enabled "CONFIG_PACKAGE_luci-app-vantage"
+          assert_enabled "CONFIG_PACKAGE_luci-theme-bootstrap"
+          assert_enabled "CONFIG_PACKAGE_luci-i18n-base-zh-cn"
+
+          # PassWall & nftables transparent proxy & dnsmasq-full
+          assert_enabled "CONFIG_PACKAGE_firewall4"
+          assert_enabled "CONFIG_PACKAGE_dnsmasq-full"
+          assert_enabled "CONFIG_PACKAGE_kmod-nft-tproxy"
+          assert_enabled "CONFIG_PACKAGE_kmod-nft-socket"
+          assert_enabled "CONFIG_PACKAGE_luci-app-passwall"
+          assert_enabled "CONFIG_PACKAGE_luci-i18n-passwall-zh-cn"
+          assert_enabled "CONFIG_PACKAGE_luci-app-passwall_Nftables_Transparent_Proxy"
+          assert_enabled "CONFIG_PACKAGE_xray-core"
+          assert_enabled "CONFIG_PACKAGE_sing-box"
+          assert_enabled "CONFIG_PACKAGE_chinadns-ng"
+          assert_enabled "CONFIG_PACKAGE_geoview"
+          assert_enabled "CONFIG_PACKAGE_v2ray-geoip"
+          assert_enabled "CONFIG_PACKAGE_v2ray-geosite"
+
+          # Forbidden conflicts (plain dnsmasq, Flow Offloading, Shortcut-FE)
+          assert_disabled "CONFIG_PACKAGE_dnsmasq"
+          assert_disabled "CONFIG_PACKAGE_luci-app-turboacc"
+          assert_disabled "CONFIG_PACKAGE_kmod-nft-offload"
+          assert_disabled "CONFIG_PACKAGE_kmod-ipt-offload"
+          assert_disabled "CONFIG_PACKAGE_kmod-fast-classifier"
+          assert_disabled "CONFIG_PACKAGE_kmod-shortcut-fe"
+          assert_disabled "CONFIG_PACKAGE_kmod-shortcut-fe-cm"
+          assert_disabled "CONFIG_PACKAGE_kmod-shortcut-fe-drv"
+
+          echo "OK: All critical .config assertions passed!"
+
+      - name: Optional SSH debug session (tmate)
+        if: ${{ inputs.ssh_debug == true }}
+        uses: mxschmitt/action-tmate@v3
+        with:
+          limit-access-to-actor: true
+
+      - name: Download package sources
+        working-directory: openwrt
+        run: |
+          make download -j8
+          # Remove any truncated/corrupted downloads smaller than 1024 bytes and re-fetch
+          bad_files="$(find dl -type f -size -1024c 2>/dev/null || true)"
+          if [ -n "$bad_files" ]; then
+            echo "Found suspicious tiny files in dl/, removing and re-downloading:"
+            echo "$bad_files"
+            find dl -type f -size -1024c -delete
+            make download -j1 V=s
+          fi
+
+      - name: Compile firmware
+        working-directory: openwrt
+        run: |
+          echo "==> Building with $(nproc) threads"
+          make -j"$(nproc)" || {
+            echo "==> Parallel build failed; retrying single-threaded verbose build (make -j1 V=s)"
+            make -j1 V=s
+          }
+
+      - name: Collect firmware images and generate SHA256 checksums
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          TARGET_DIR="openwrt/bin/targets/${TARGET_BOARD}/${TARGET_SUBTARGET}"
+          OUT_DIR="${GITHUB_WORKSPACE}/release_assets"
+          mkdir -p "${OUT_DIR}"
+
+          echo "=== Files in ${TARGET_DIR} ==="
+          ls -lh "${TARGET_DIR}"
+
+          # Collect device firmware images (sysupgrade / factory / initramfs) and build metadata
+          find "${TARGET_DIR}" -maxdepth 1 -type f \
+            \( -name "*${DEVICE_PROFILE}*sysupgrade*" \
+            -o -name "*${DEVICE_PROFILE}*factory*" \
+            -o -name "*${DEVICE_PROFILE}*initramfs*" \
+            -o -name "*.manifest" \
+            -o -name "config.buildinfo" \) \
+            -exec cp -v {} "${OUT_DIR}/" \;
+
+          # Fallback: if naming differs slightly, collect all .bin/.itb images in target dir
+          fw_count="$(find "${OUT_DIR}" -maxdepth 1 -type f \( -name "*.bin" -o -name "*.itb" \) | wc -l)"
+          if [ "$fw_count" -eq 0 ]; then
+            find "${TARGET_DIR}" -maxdepth 1 -type f \( -name "*.bin" -o -name "*.itb" \) \
+              -exec cp -v {} "${OUT_DIR}/" \;
+          fi
+
+          fw_count="$(find "${OUT_DIR}" -maxdepth 1 -type f \( -name "*.bin" -o -name "*.itb" \) | wc -l)"
+          if [ "$fw_count" -eq 0 ]; then
+            echo "ERROR: No firmware image (.bin/.itb) found in ${TARGET_DIR}!" >&2
+            exit 1
+          fi
+
+          (
+            cd "${OUT_DIR}"
+            sha256sum * > sha256sums.txt
+          )
+
+          echo "=== Release assets ==="
+          ls -lh "${OUT_DIR}"
+          echo "=== sha256sums.txt ==="
+          cat "${OUT_DIR}/sha256sums.txt"
+
+          BUILD_DATE="$(date +'%Y-%m-%d %H:%M %Z')"
+          CUSTOM_TAG="$(printf '%s' "${INPUT_RELEASE_TAG}" | tr -s '[:space:]' '-' | sed 's/^-//;s/-$//')"
+          if [ -n "${CUSTOM_TAG}" ]; then
+            RELEASE_TAG="${CUSTOM_TAG}"
+          else
+            RELEASE_TAG="JCG-Q30-Pro-$(date +'%Y%m%d-%H%M')"
+          fi
+          {
+            echo "BUILD_DATE=${BUILD_DATE}"
+            echo "RELEASE_TAG=${RELEASE_TAG}"
+          } >> "${GITHUB_ENV}"
+
+          cat <<EOF > "${GITHUB_WORKSPACE}/release_notes.md"
+          ## JCG Q30 / Q30 Pro — ImmortalWrt 24.10 (Linux 6.6) 定制固件
+
+          > **Powered By 小赵先生**
+
+          - **构建时间**：${BUILD_DATE}
+          - **上游源码**：\`${UPSTREAM_REPO}\`（分支：\`${UPSTREAM_BRANCH}\`）
+          - **目标平台**：\`${TARGET_BOARD}/${TARGET_SUBTARGET}\` / \`${DEVICE_PROFILE}\`
+          - **默认后台地址**：\`http://192.168.6.1\`（用户名 \`root\`，默认密码为空）
+          - **默认主题 / 语言**：Vantage（含 Dashboard，保留 Bootstrap 回退） / 简体中文（\`Asia/Shanghai\`）
+          - **驱动与加速**：MTK 闭源 \`mt_wifi\` + HWNAT/PPE + WARP/WED（已禁用主线 Flow Offloading / Shortcut-FE）
+          - **内置 PassWall**：\`fw4/nftables\` 透明代理（\`xray-core\`、\`sing-box\`、\`chinadns-ng\`、\`geoview\`、\`v2ray-geoip\`、\`v2ray-geosite\`、\`dnsmasq-full\`）
+
+          ### SHA256 校验值
+
+          \`\`\`text
+          $(cat "${OUT_DIR}/sha256sums.txt")
+          \`\`\`
+          EOF
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImmortalWrt-JCG-Q30-Pro-${{ env.RELEASE_TAG }}
+          path: release_assets/
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release != false }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "ImmortalWrt 24.10 JCG Q30 Pro (${{ env.RELEASE_TAG }})"
+          body_path: release_notes.md
+          files: release_assets/*
+          make_latest: true
