@@ -18,6 +18,35 @@ require_file() {
 }
 
 # ------------------------------------------------------------------------------
+# MTWiFi WPA3/SAE: upstream sec_cmm.h includes SAE definitions only for the
+# supplicant, but its by-value fields are enabled for DOT11_SAE_SUPPORT too.
+# Keep WPA3 enabled and align the include guard with the fields below.
+# Verified against padavanonly openwrt-24.10-6.6 commit c377f2a.
+# ------------------------------------------------------------------------------
+echo "==> Fixing MTWiFi WPA3/SAE header include guard"
+SAE_HEADER="package/mtk/drivers/mt_wifi/src/mt_wifi/embedded/include/security/sec_cmm.h"
+require_file "$SAE_HEADER"
+
+python3 - "$SAE_HEADER" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+content = path.read_bytes()
+old = b'#ifdef SUPP_SAE_SUPPORT\n#include "security/sae_cmm.h"\n#endif'
+new = b'#if defined(DOT11_SAE_SUPPORT) || defined(SUPP_SAE_SUPPORT)\n#include "security/sae_cmm.h"\n#endif'
+if content.count(new) == 1 and old not in content:
+    print(f"OK: SAE include guard already fixed in {path}")
+elif content.count(old) == 1 and new not in content:
+    path.write_bytes(content.replace(old, new, 1))
+    if path.read_bytes().count(new) != 1:
+        sys.exit(f"ERROR: Failed to verify SAE include guard in {path}")
+    print(f"OK: Patched and verified SAE include guard in {path}")
+else:
+    sys.exit(f"ERROR: Unexpected SAE include guard in {path}; inspect upstream changes")
+PY
+
+# ------------------------------------------------------------------------------
 # 1. Default LAN IP -> 192.168.6.1 (in package/base-files/files/bin/config_generate)
 # ------------------------------------------------------------------------------
 echo "==> [1/6] Ensuring default LAN IP is 192.168.6.1 in config_generate"
